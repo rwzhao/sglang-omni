@@ -465,6 +465,73 @@ def test_voxtral_collect_audio_step_reuses_output_tokens_for_eos_filter() -> Non
     assert len(requests[0].data.output_codes) == 1
 
 
+def test_voxtral_reprefill_after_retraction_embeds_decoded_frames_as_audio() -> None:
+    """A retracted request re-prefills its decoded frames from their audio codes.
+
+    The re-prefill extend covered decoded semantic ids with text embeddings and left the last frame's feedback embedding queued, so the resumed request decoded from a corrupted context.
+    """
+    from sglang_omni.models.voxtral_tts.model_runner import VoxtralTTSModelRunner
+
+    hidden_size = 4
+    audio_token_id = 24
+    text_embedding = torch.nn.Embedding(64, hidden_size)
+    voice_embedding = torch.arange(2 * hidden_size, dtype=torch.float32).reshape(
+        2, hidden_size
+    )
+
+    def audio_token_embedding(codes: torch.Tensor) -> torch.Tensor:
+        return (
+            (1000.0 * codes.to(torch.float32))
+            .unsqueeze(-1)
+            .expand(*codes.shape, hidden_size)
+        )
+
+    runner = VoxtralTTSModelRunner.__new__(VoxtralTTSModelRunner)
+    runner.model = SimpleNamespace(
+        get_input_embeddings=lambda: text_embedding,
+        audio_token_embedding=audio_token_embedding,
+    )
+    prompt_ids = torch.tensor([1, audio_token_id, audio_token_id, 2])
+    output_codes = [torch.tensor([7, 1, 2]), torch.tensor([8, 3, 4])]
+    fill_ids = torch.cat([prompt_ids, torch.tensor([7, 8])])
+
+    def make_request(prefix_len: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            data=SimpleNamespace(
+                req=SimpleNamespace(
+                    prefix_len=prefix_len, extend_len=len(fill_ids) - prefix_len
+                ),
+                input_ids=prompt_ids,
+                voice_embedding=voice_embedding,
+                audio_token_id=audio_token_id,
+                output_codes=list(output_codes),
+                pending_feedback_queue=collections.deque([torch.ones(hidden_size)]),
+            )
+        )
+
+    full = make_request(prefix_len=0)
+    cached = make_request(prefix_len=5)
+    forward_batch = SimpleNamespace(input_ids=torch.cat([fill_ids, fill_ids[5:]]))
+
+    with torch.no_grad():
+        input_embeds = runner.build_prefill_input_embeds(forward_batch, [full, cached])
+        frame_embeds = (
+            torch.tensor([10000.0, 15000.0]).unsqueeze(-1).expand(2, hidden_size)
+        )
+        expected = torch.cat(
+            [
+                text_embedding(prompt_ids[:1]),
+                voice_embedding,
+                text_embedding(prompt_ids[3:]),
+                frame_embeds,
+                frame_embeds[1:],
+            ]
+        )
+    assert torch.equal(input_embeds, expected)
+    assert not full.data.pending_feedback_queue
+    assert not cached.data.pending_feedback_queue
+
+
 def test_voxtral_decode_writes_feedback_buffer_for_standard_forward() -> None:
     from sglang_omni.models.voxtral_tts.model_runner import VoxtralTTSModelRunner
 

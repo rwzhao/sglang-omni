@@ -116,36 +116,58 @@ class VoxtralTTSModelRunner(ModelRunner):
         for sched_req in requests:
             data: VoxtralSGLangRequestData = sched_req.data
             req = data.req
-            req_len = req.extend_len
+            extend_len = req.extend_len
             prefix_len = req.prefix_len
-            full_ids = data.input_ids
-            current_ids = full_ids[prefix_len : prefix_len + req_len]
+            prompt_ids = data.input_ids
+            prompt_len = len(prompt_ids)
+            prompt_end = min(prefix_len + extend_len, prompt_len)
+            current_ids = prompt_ids[prefix_len:prompt_end]
             audio_positions = (current_ids == int(data.audio_token_id)).nonzero(
                 as_tuple=True
             )[0]
-            if audio_positions.numel() == 0 or data.voice_embedding is None:
-                offset += req_len
-                continue
-            else:
-                pass
-            previous_audio = int(
-                (full_ids[:prefix_len] == int(data.audio_token_id)).sum()
-            )
-            voice = data.voice_embedding.to(
-                device=input_embeds.device,
-                dtype=input_embeds.dtype,
-            )
-            n_frames = min(
-                int(audio_positions.numel()), voice.shape[0] - previous_audio
-            )
-            if n_frames > 0:
-                rows = (
-                    audio_positions[:n_frames].to(device=input_embeds.device) + offset
+            if audio_positions.numel() > 0 and data.voice_embedding is not None:
+                previous_audio = int(
+                    (prompt_ids[:prefix_len] == int(data.audio_token_id)).sum()
                 )
-                input_embeds[rows] = voice[previous_audio : previous_audio + n_frames]
+                voice = data.voice_embedding.to(
+                    device=input_embeds.device,
+                    dtype=input_embeds.dtype,
+                )
+                n_frames = min(
+                    int(audio_positions.numel()), voice.shape[0] - previous_audio
+                )
+                if n_frames > 0:
+                    rows = (
+                        audio_positions[:n_frames].to(device=input_embeds.device)
+                        + offset
+                    )
+                    input_embeds[rows] = voice[
+                        previous_audio : previous_audio + n_frames
+                    ]
+                else:
+                    pass
             else:
                 pass
-            offset += req_len
+            # A retracted request re-prefills its decoded frames, which decode fed as summed codebook embeddings.
+            first_frame = max(prefix_len, prompt_len) - prompt_len
+            end_frame = prefix_len + extend_len - prompt_len
+            if end_frame > first_frame:
+                assert end_frame <= len(data.output_codes)
+                frame_codes = torch.stack(data.output_codes[first_frame:end_frame]).to(
+                    device=input_embeds.device
+                )
+                frame_embeds = self.model.audio_token_embedding(
+                    frame_codes.unsqueeze(2)
+                ).sum(dim=1)[:, 0]
+                first_row = offset + prompt_len + first_frame - prefix_len
+                input_embeds[first_row : first_row + end_frame - first_frame] = (
+                    frame_embeds.to(dtype=input_embeds.dtype)
+                )
+                # The last frame's queued feedback embedding is now in this extend.
+                data.pending_feedback_queue.clear()
+            else:
+                pass
+            offset += extend_len
         return input_embeds
 
     def collect_audio_step(

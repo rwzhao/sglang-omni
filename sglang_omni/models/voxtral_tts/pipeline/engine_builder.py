@@ -61,12 +61,14 @@ class VoxtralTtsEngineBuilder(TtsEngineBuilder[VoxtralSGLangRequestData]):
     def __init__(
         self,
         *,
-        enable_async_decode: bool | None,
-        async_prefill: bool,
+        enable_async_decode: bool | None = None,
+        async_prefill: bool = False,
+        async_decode_min_batch_size: int = 1,
     ) -> None:
+        self.voice_embeddings: dict[str, Tensor] = {}
         self.enable_async_decode = enable_async_decode
         self.async_prefill = async_prefill
-        self.voice_embeddings: dict[str, Tensor] = {}
+        self.async_decode_min_batch_size = async_decode_min_batch_size
 
     def pre_infra_setup(self, checkpoint_dir: str) -> None:
         del checkpoint_dir
@@ -142,6 +144,8 @@ class VoxtralTtsEngineBuilder(TtsEngineBuilder[VoxtralSGLangRequestData]):
             "stream_output_builder": request_builders.VoxtralStreamOutput(),
             "enable_async_decode": enable_async_decode,
             "async_prefill": self.async_prefill and enable_async_decode,
+            "async_decode_min_batch_size": self.async_decode_min_batch_size,
+            "async_decode_resolve_before_prefill": True,
         }
 
     def make_adapters(self, model: VoxtralSGLangTTSModel | None) -> tuple[

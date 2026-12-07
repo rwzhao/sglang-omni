@@ -257,12 +257,13 @@ class VoxtralTTSModelRunner(ModelRunner):
         scheduler_output: SchedulerOutput,
         outputs: dict[str, RequestOutput],
     ) -> None:
-        # note (rongwen): an empty launch returns before collecting, so its result has no codes.
-        if not scheduler_output.requests:
+        # note (rongwen): an empty launch returns before collecting, so its result
+        # carries no codes; a result can also reach finalize without a collect.
+        step_codes = getattr(result, "voxtral_codes", None)
+        if step_codes is None:
             return
         else:
             pass
-        step_codes = result.voxtral_codes
         result.voxtral_codes = None
         codes = step_codes.codes
         host_codes = step_codes.host_codes

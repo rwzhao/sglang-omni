@@ -54,7 +54,11 @@ def test_voxtral_stage_factories_preserve_generation_placement_and_resolve_vocod
     generation = stages.create_generation_executor("model", gpu_id=3)
 
     assert generation == "generation"
-    assert captured["builder"] == {"enable_async_decode": None, "async_prefill": False}
+    assert captured["builder"] == {
+        "enable_async_decode": None,
+        "async_prefill": False,
+        "async_decode_min_batch_size": 1,
+    }
     assert captured["build"] == (
         "model",
         {
@@ -70,8 +74,13 @@ def test_voxtral_stage_factories_preserve_generation_placement_and_resolve_vocod
         gpu_id=5,
         enable_async_decode=True,
         async_prefill=True,
+        async_decode_min_batch_size=2,
     )
-    assert captured["builder"] == {"enable_async_decode": True, "async_prefill": True}
+    assert captured["builder"] == {
+        "enable_async_decode": True,
+        "async_prefill": True,
+        "async_decode_min_batch_size": 2,
+    }
     assert captured["build"] == (
         "model",
         {
@@ -128,6 +137,8 @@ def test_voxtral_builder_enables_async_decode_on_cuda_only(
     extras = builder.extra_scheduler_kwargs()
 
     assert extras["enable_async_decode"] is expected
+    assert extras["async_decode_min_batch_size"] == 1
+    assert extras["async_decode_resolve_before_prefill"] is True
     assert "stream_output_builder" in extras
 
 
@@ -796,8 +807,17 @@ def test_voxtral_generation_reenables_cuda_graph_after_bootstrap(
     from sglang_omni.platforms import current_platform
 
     monkeypatch.setattr(current_platform, "device_type", "cuda", raising=False)
-    scheduler = stages.create_generation_executor("model", device="cuda", gpu_id=0)
+    scheduler = stages.create_generation_executor(
+        "model",
+        device="cuda",
+        gpu_id=0,
+        enable_async_decode=True,
+        async_decode_min_batch_size=2,
+    )
 
+    assert scheduler.enable_async_decode is True
+    assert scheduler.async_decode_min_batch_size == 2
+    assert scheduler.async_decode_resolve_before_prefill is True
     assert build_kwargs["disable_cuda_graph"] is False
     assert build_kwargs["cuda_graph_bs"] == [1, 2, 4, 8, 12, 16]
     assert build_kwargs["cuda_graph_max_bs"] == 16

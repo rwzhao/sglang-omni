@@ -4,14 +4,23 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from sglang_omni.models.voxtral_tts.acoustic_transformer import AudioSpecialTokens
 from sglang_omni.models.voxtral_tts.model_runner import VoxtralTTSModelRunner
+from sglang_omni.models.voxtral_tts.request_builders import VoxtralSGLangRequestData
 from sglang_omni.models.voxtral_tts.sglang_model import VoxtralSGLangTTSModel
-from sglang_omni.scheduling.types import RequestOutput
+from sglang_omni.platforms import current_platform
+from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
+from sglang_omni.scheduling.types import (
+    RequestOutput,
+    SchedulerOutput,
+    SchedulerRequest,
+)
+from tests.unit_test.fakes import FakeExecutionBridge
 
 
 def build_runner() -> VoxtralTTSModelRunner:
@@ -193,6 +202,11 @@ def test_empty_launch_then_post_process_is_a_noop() -> None:
     assert runner.post_decode_launch(result, forward_batch, []) is None
     runner.post_process_outputs(result, SimpleNamespace(requests=[]), {})
 
+    # A result that never collected at all has no `voxtral_codes` attribute.
+    runner.post_process_outputs(
+        SimpleNamespace(), SimpleNamespace(requests=[build_request("a")]), {}
+    )
+
     assert runner.model.run_acoustic_transformer.calls == 0
 
 
@@ -359,3 +373,83 @@ def test_launch_matches_sync_collect_on_eager_fallback() -> None:
 
     assert runs[0] == runs[1]
     assert runs[0][0] == [[[3, 10]], [[12, 5]]]
+
+
+def test_execute_launch_resolve_keeps_feedback_and_outputs_in_step_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One stream continues while a second reaches EOS and a third is retracted with two steps in flight."""
+    eos = AudioSpecialTokens.id(AudioSpecialTokens.end_audio)
+    model = SimpleNamespace(
+        hidden_size=1,
+        decode_input_embed_buffer=torch.zeros(3, 1),
+        run_acoustic_transformer=torch.nn.Identity(),
+        audio_token_embedding=lambda codes: codes.unsqueeze(-1),
+    )
+    worker = Mock(
+        gpu_id=0,
+        model_runner=SimpleNamespace(
+            model=model,
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros(4, 1, dtype=torch.long)
+            ),
+        ),
+    )
+    worker.forward_batch_generation.side_effect = [
+        SimpleNamespace(
+            logits_output=SimpleNamespace(
+                hidden_states=torch.tensor(codes).unsqueeze(1)
+            ),
+            next_token_ids=None,
+            can_run_cuda_graph=False,
+        )
+        for codes in ([11, eos, 31], [22, 23, 32], [33])
+    ]
+    bridge = FakeExecutionBridge("cpu")
+    monkeypatch.setattr(current_platform, "get_device", lambda device_id: bridge.device)
+    runner = VoxtralTTSModelRunner(worker, SGLangOutputProcessor())
+    runner.bind_execution_bridge(bridge)
+    runner.host_staging_buffers = [
+        torch.empty(3, 1, dtype=torch.long) for _ in range(2)
+    ]
+    batch = Mock(is_prefill_only=False)
+    batch.forward_mode.is_extend.return_value = False
+    forward_batch = SimpleNamespace(
+        req_pool_indices=torch.tensor([0, 1, 2]),
+        forward_mode=SimpleNamespace(is_extend=lambda: False),
+    )
+    runner.build_forward_batch = Mock(return_value=(forward_batch, batch, False))
+    requests = [
+        SchedulerRequest(
+            name,
+            data=VoxtralSGLangRequestData(
+                stream=True,
+                req=SimpleNamespace(
+                    finished=Mock(return_value=False), is_retracted=False
+                ),
+            ),
+        )
+        for name in ("active", "finished", "retracted")
+    ]
+    active, finished, retracted = (request.data for request in requests)
+    scheduled = SchedulerOutput(requests=requests, batch_data=batch)
+
+    # note (rongwen): step two needs the first frame's feedback before the host resolves step one.
+    first = runner.execute_launch(scheduled)
+    second = runner.execute_launch(scheduled)
+    assert model.decode_input_embed_buffer[0].item() == 11
+    retracted.req.is_retracted = True
+    runner.execute_resolve(first)
+    finished.req.finished.return_value = True
+    # note (rongwen): step three reuses step one's host buffer while the active stream still holds its first frame.
+    third = runner.execute_launch(
+        SchedulerOutput(requests=requests[:1], batch_data=batch)
+    )
+    runner.execute_resolve(second)
+    runner.execute_resolve(third)
+
+    assert [row.item() for row in active.output_codes] == [11, 22, 33]
+    assert [row.item() for row in active.stream_pending_rows] == [11, 22, 33]
+    assert runner.feedback_embeds[0, 0].item() == 33
+    for skipped in (finished, retracted):
+        assert not (skipped.output_codes or skipped.stream_pending_rows)
